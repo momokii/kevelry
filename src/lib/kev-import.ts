@@ -16,6 +16,20 @@ import type { CveDatabase } from "./db";
 export const KEV_FEED_URL =
   "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
+/**
+ * CISA's own mirror of the same catalog, in the `cisagov` GitHub organisation.
+ *
+ * The primary feed sits behind an edge filter that answers `403` to some
+ * networks and datacentre ranges; on 2026-12-05 this host was one of them, so
+ * the catalog froze at `2026.11.30` while the mirror already carried
+ * `2026.12.04`. A fixed second URL (never caller-supplied) keeps that failure
+ * from being silent, and `SOURCES.md` already records this mirror as an
+ * acceptable KEV source. Both URLs are pinned constants so a redirect cannot
+ * steer the request elsewhere.
+ */
+export const KEV_FEED_FALLBACK_URL =
+  "https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json";
+
 export const KEV_MAX_ENTRIES = 100_000;
 export const KEV_MAX_STRING = 512;
 
@@ -55,7 +69,16 @@ export interface KevImportResult {
   added: string[];
   removed: string[];
   unmatched: string[];
+  /**
+   * Which fixed URL served the catalog. Absent from a direct `importKevCatalog`
+   * call (no fetch happened); `importKevFromUrl` always sets it so an operator
+   * can tell a mirrored day from a healthy primary one.
+   */
+  feed?: KevFeed;
 }
+
+/** The two fixed catalog URLs: CISA's feed, and CISA's own GitHub mirror. */
+export type KevFeed = "primary" | "mirror";
 
 export interface KevImportOptions {
   now?: string;
@@ -300,29 +323,84 @@ export function importKevCatalog(
  * Fetch the live KEV catalog JSON. Fixed URL only (no caller-supplied URL,
  * so server-side requests cannot be redirected at arbitrary hosts).
  */
-export async function fetchKevCatalog(fetcher: typeof fetch = fetch): Promise<unknown> {
-  const response = await fetcher(KEV_FEED_URL, {
+async function fetchKevJson(url: string, fetcher: typeof fetch): Promise<unknown> {
+  const response = await fetcher(url, {
     headers: { accept: "application/json" },
   });
   if (!response.ok) {
-    throw new KevImportError(`KEV fetch failed: HTTP ${response.status}.`);
+    throw new KevImportError(`KEV fetch failed: HTTP ${response.status} (${url}).`);
   }
   const text = await response.text();
   if (text.length > 50_000_000) {
-    throw new KevImportError("KEV response exceeds the 50MB safety bound; import aborted.");
+    throw new KevImportError(
+      `KEV response exceeds the 50MB safety bound; import aborted (${url}).`,
+    );
   }
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new KevImportError("KEV response is not valid JSON; import aborted.");
+    throw new KevImportError(`KEV response is not valid JSON; import aborted (${url}).`);
   }
 }
 
-/** Fetch the live catalog, then validate and atomically publish it. */
+/**
+ * Fetch the catalog from CISA, falling back to CISA's own GitHub mirror when
+ * the primary feed is unreachable. The fallback is a second fixed URL, not a
+ * redirect: a `403` from an edge filter and a dead network are both failures
+ * the mirror can answer, and a redirect still cannot leave the two hosts.
+ *
+ * The chosen feed is returned, not inferred later: a served request is not the
+ * same fact as a healthy primary, and an operator debugging a frozen catalog
+ * needs to see which URL answered.
+ */
+export async function fetchKevCatalogWithFallback(
+  fetcher: typeof fetch = fetch,
+): Promise<{ raw: unknown; feed: KevFeed }> {
+  try {
+    return { raw: await fetchKevJson(KEV_FEED_URL, fetcher), feed: "primary" };
+  } catch (primary) {
+    const primaryDetail = primary instanceof Error ? primary.message : String(primary);
+    try {
+      return { raw: await fetchKevJson(KEV_FEED_FALLBACK_URL, fetcher), feed: "mirror" };
+    } catch (fallback) {
+      const fallbackDetail = fallback instanceof Error ? fallback.message : String(fallback);
+      throw new KevImportError(
+        `KEV fetch failed on the primary feed and its official mirror: ${primaryDetail} | ${fallbackDetail}`.slice(
+          0,
+          2000,
+        ),
+      );
+    }
+  }
+}
+
+/**
+ * Fetch the live catalog, then validate and atomically publish it.
+ *
+ * A fetch that never reaches the validator used to leave no trace: no
+ * `sync_runs` row was written, so `/api/v1/health` reported the last *success* as
+ * the last check and `error: null` while the catalog aged for days. Recording
+ * the failed attempt makes the provenance block tell the truth, and the next
+ * scheduled cycle still retries because no data was accepted. A successful
+ * mirrored fetch is reported through `onFeed` (and on the result) so a standing
+ * primary failure is not masked by working data.
+ */
 export async function importKevFromUrl(
   db: CveDatabase,
-  options: KevImportOptions & { fetcher?: typeof fetch } = {},
+  options: KevImportOptions & {
+    fetcher?: typeof fetch;
+    onFeed?: (feed: KevFeed) => void;
+  } = {},
 ): Promise<KevImportResult> {
-  const raw = await fetchKevCatalog(options.fetcher ?? fetch);
-  return importKevCatalog(db, raw, { now: options.now });
+  const now = options.now ?? new Date().toISOString();
+  let fetched: { raw: unknown; feed: KevFeed };
+  try {
+    fetched = await fetchKevCatalogWithFallback(options.fetcher ?? fetch);
+  } catch (error) {
+    const detail = (error instanceof Error ? error.message : String(error)).slice(0, 2000);
+    db.runBoundedWrite(() => recordSyncRun(db, null, "failed", now, detail));
+    throw error;
+  }
+  options.onFeed?.(fetched.feed);
+  return { ...importKevCatalog(db, fetched.raw, { now }), feed: fetched.feed };
 }

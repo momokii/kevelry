@@ -5,6 +5,22 @@ short but complete enough for someone who was not in the session.
 
 ---
 
+**Decision:** Read KEV from CISA's feed with CISA's own `cisagov/kev-data` GitHub mirror as a fixed fallback, and record a failed attempt in `sync_runs` when both fail. Split the edge proxy into two listeners so the tunnel origin and the tailnet binding have separate trust rules.
+
+**Date:** 2026-12-05
+
+**Context:** CISA's feed answered `403` to this host from 2026-12-02. The import threw before the validator, so no `sync_runs` row was written; `/api/v1/health` kept reporting the last success as the last check with `error: null`, and the catalog froze at `2026.11.30` while CISA had published `2026.12.04` with four December additions. Separately, Docker's NAT presents every peer as the bridge gateway, so the single Caddy listener could not tell a tunnel request from a tailnet request and `TRUST_PROXY` accepted `Cf-Connecting-IP` from any caller; a tailnet caller could mint a fresh 600-request budget by sending a new value.
+
+**Rationale:** The mirror is already recorded as an acceptable KEV source in `SOURCES.md` and both URLs are fixed constants, so the fallback adds resilience without adding an SSRF surface or a new dependency. Writing the failed run is the smallest change that makes the provenance block truthful, and the scheduler already retries when nothing was accepted. Two listeners make the trust boundary structural instead of a comment: only the loopback-only tunnel origin may read the edge header, and the tailnet listener overwrites all forwarding headers with the observed peer.
+
+**Alternatives Rejected:** Trusting an incoming `X-Forwarded-For` on the single listener (the original behaviour; spoofable, and the claim in the Caddyfile was false); adding a shared secret header to the tunnel config (moves a security property outside the repo and breaks on a fresh tunnel); dropping the tailnet binding entirely (the owner uses it); treating a failed fetch as a normal import error without a ledger row (keeps the silent-stale failure mode); scraping a third-party KEV mirror (licensing and availability unverified).
+
+**Security Implications:** Positive on both counts: a refused feed can no longer masquerade as fresh data, and a private-network caller can no longer choose its rate-limit identity. The tunnel origin remains loopback-only; all page and API security headers are unchanged and were re-checked on both paths.
+
+**Impact:** Unreleased (built and deployed locally as `cve-change-radar:local`, not published; version stays 4.1.1), no migration, no API shape change. `compose.yaml` now maps the tailnet port to container `:8081`; `docs/deployment/cloudflare-tunnel.md` and `docs/DATA_WORKFLOW.md` record the new rules. The forward plan for a major next release is `docs/research/V5_SCOPE.md`.
+
+---
+
 **Decision:** Switch the live deployment from serve-only to scheduled refresh (Option A).
 
 **Date:** 2026-10-28

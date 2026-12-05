@@ -13,10 +13,12 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { type CveDatabase, openDatabase } from "../src/lib/db";
 import {
+  KEV_FEED_FALLBACK_URL,
   KEV_FEED_URL,
   KevImportError,
-  fetchKevCatalog,
+  fetchKevCatalogWithFallback,
   importKevCatalog,
+  importKevFromUrl,
 } from "../src/lib/kev-import";
 
 const tempDirs: string[] = [];
@@ -321,10 +323,96 @@ describe("KEV snapshot importer (todo 9)", () => {
 
   it.skip("live smoke: fetches and validates the real KEV catalog (needs network)", async () => {
     expect(KEV_FEED_URL).toMatch(/^https:\/\/www\.cisa\.gov\//);
-    const raw = await fetchKevCatalog();
+    const { raw, feed } = await fetchKevCatalogWithFallback();
+    expect(feed).toMatch(/^(primary|mirror)$/);
     const db = makeDb();
     const outcome = importKevCatalog(db, raw, { now: new Date().toISOString() });
     expect(outcome.ok).toBe(true);
     expect(outcome.total).toBeGreaterThan(0);
+  });
+});
+
+// The live failure this suite pins (2026-12-05): CISA's feed answered `403` to
+// this host, the import threw before the validator, and no `sync_runs` row was
+// written — so health reported the last success as the last check with
+// `error: null` while the catalog aged for days. These tests use fake fetchers
+// and synthetic records; the network is never touched.
+describe("KEV feed fallback and failed-attempt evidence", () => {
+  function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  function runs(
+    db: CveDatabase,
+  ): Array<{ status: string; revision: string | null; error: string | null }> {
+    return db.handle
+      .prepare("SELECT status, revision, error FROM sync_runs WHERE source = 'kev' ORDER BY id ASC")
+      .all() as Array<{ status: string; revision: string | null; error: string | null }>;
+  }
+
+  const LIVE = catalog("2026.12.04", STAMP_B, [kevEntry("CVE-2099-0100")]);
+
+  it("uses CISA's GitHub mirror when the primary feed refuses the request", async () => {
+    const db = makeDb();
+    const calls: string[] = [];
+    const feeds: string[] = [];
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input.toString();
+      calls.push(url);
+      if (url === KEV_FEED_URL) return new Response("Access Denied", { status: 403 });
+      if (url === KEV_FEED_FALLBACK_URL) return jsonResponse(LIVE);
+      throw new Error(`unexpected url ${url}`);
+    }) as typeof fetch;
+
+    const outcome = await importKevFromUrl(db, {
+      fetcher,
+      now: NOW_B,
+      onFeed: (feed) => feeds.push(feed),
+    });
+    expect(outcome.catalogVersion).toBe("2026.12.04");
+    // The mirror answered, and the caller can say so: fresh data is not proof
+    // that the primary feed is healthy.
+    expect(outcome.feed).toBe("mirror");
+    expect(feeds).toEqual(["mirror"]);
+    expect(calls).toEqual([KEV_FEED_URL, KEV_FEED_FALLBACK_URL]);
+    expect(membership(db)).toEqual(["CVE-2099-0100"]);
+    expect(runs(db)).toMatchObject([{ status: "succeeded", revision: "2026.12.04" }]);
+  });
+
+  it("does not touch the mirror when the primary feed answers", async () => {
+    const calls: string[] = [];
+    const fetcher = (async (input: string | URL | Request) => {
+      calls.push(typeof input === "string" ? input : input.toString());
+      return jsonResponse(LIVE);
+    }) as typeof fetch;
+
+    const fetched = await fetchKevCatalogWithFallback(fetcher);
+    expect(fetched.feed).toBe("primary");
+    expect(fetched.raw).toMatchObject({ catalogVersion: "2026.12.04" });
+    expect(calls).toEqual([KEV_FEED_URL]);
+  });
+
+  it("records a failed sync run when both feeds fail, naming both attempts", async () => {
+    const db = makeDb();
+    const fetcher = (async () => new Response("nope", { status: 503 })) as typeof fetch;
+
+    await expect(importKevFromUrl(db, { fetcher, now: NOW_B })).rejects.toBeInstanceOf(
+      KevImportError,
+    );
+    const [run] = runs(db);
+    if (run === undefined) throw new Error("expected one failed sync run");
+    expect(run.status).toBe("failed");
+    expect(run.revision).toBeNull();
+    expect(run.error).toContain(KEV_FEED_URL);
+    expect(run.error).toContain(KEV_FEED_FALLBACK_URL);
+    expect(membership(db)).toEqual([]);
+  });
+
+  it("keeps both feed URLs pinned to official https hosts", () => {
+    expect(KEV_FEED_URL).toMatch(/^https:\/\/www\.cisa\.gov\//);
+    expect(KEV_FEED_FALLBACK_URL).toMatch(/^https:\/\/raw\.githubusercontent\.com\/cisagov\//);
   });
 });

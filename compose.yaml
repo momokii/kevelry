@@ -106,14 +106,15 @@ services:
       app:
         condition: service_healthy
     ports:
-      # Exactly two bindings, never 0.0.0.0:
-      #   127.0.0.1:18080 — Cloudflare Tunnel origin (cloudflared is host-network)
-      #   <tailnet>:3100  — the Tailscale URL the owner already uses
+      # Exactly two bindings, never 0.0.0.0, and one Caddy listener each:
+      #   127.0.0.1:18080 — Cloudflare Tunnel origin (cloudflared is host-network);
+      #                     Caddy's :8080 trusts Cf-Connecting-Ip here.
+      #   <tailnet>:3100  — the Tailscale URL the owner already uses; Caddy's
+      #                     :8081 believes only the observed peer, never a header.
       # 8080 on this host belongs to cadvisor, which listens on 0.0.0.0:8080,
-      # so the tunnel origin uses 18080; the Caddyfile still listens on :8080
-      # inside the container.
+      # so the tunnel origin uses 18080.
       - "${PROXY_BIND_ADDR:-127.0.0.1}:${PROXY_PORT:-18080}:8080"
-      - "${PROXY_TAILSCALE_ADDR:-127.0.0.1}:${PROXY_TAILSCALE_PORT:-3100}:8080"
+      - "${PROXY_TAILSCALE_ADDR:-127.0.0.1}:${PROXY_TAILSCALE_PORT:-3100}:8081"
     volumes:
       - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

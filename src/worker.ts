@@ -65,7 +65,7 @@ import {
 import { resolveEpssRetentionDays } from "./lib/retention";
 import { ABANDONED_SYNC_RUN_AGE_MS, sweepAbandonedSyncRuns } from "./lib/sync-run-sweep";
 import { EXPLOIT_REF_BACKFILL, backfillExploitRefsOnce } from "./lib/exploit-ref";
-import { importKevFromUrl, type KevImportResult } from "./lib/kev-import";
+import { importKevFromUrl, type KevFeed, type KevImportResult } from "./lib/kev-import";
 import {
   IngestionScheduler,
   installShutdownHandlers,
@@ -121,6 +121,8 @@ export function resolveCvePin(env: Record<string, string | undefined> = process.
 export interface SourceJobDeps {
   cveImport?: (db: CveDatabase) => CveImportOutcome | Promise<CveImportOutcome>;
   kevImport?: (db: CveDatabase) => Promise<KevImportResult>;
+  /** Reported after a successful KEV import, naming the feed that served it. */
+  onKevFeed?: (feed: KevFeed) => void;
   epssImport?: (db: CveDatabase) => Promise<EpssImportResult>;
   repoUrl?: string;
   revision?: string;
@@ -412,6 +414,7 @@ export function createSourceJobs(db: CveDatabase, deps: SourceJobDeps = {}): Sou
         deps.kevImport !== undefined
           ? await deps.kevImport(db)
           : await importKevFromUrl(db, { fetcher: kevFetcher });
+      if (result.feed !== undefined) deps.onKevFeed?.(result.feed);
       return { ok: true, version: result.catalogVersion };
     } catch (error) {
       return failure("kev", error);
@@ -624,6 +627,11 @@ export async function runWorker(options: RunWorkerOptions = {}): Promise<{
   const jobs = createSourceJobs(db, {
     ...options.deps,
     workDir: options.deps?.workDir ?? path.join(dataDir, "tmp"),
+    onKevFeed: (feed) => {
+      // Data can be fresh and still be served by the mirror; say so, because the
+      // primary failure is the thing an operator has to chase.
+      if (feed === "mirror") log({ event: "kev-feed-fallback", source: "kev", feed });
+    },
     onEpssReport: (report) => {
       if (report.alreadyCurrent) {
         // Same CSV as the accepted run: no rows rewritten this cycle.

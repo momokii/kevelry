@@ -83,6 +83,12 @@ Do not mix unrelated baselines or require an expired rolling delta log for recov
 
 ## KEV and EPSS Ingestion
 
+- Read KEV from CISA's feed, falling back to CISA's own `cisagov/kev-data` GitHub
+  mirror when the primary host refuses the request (an edge filter answered `403`
+  to this deployment's network on 2026-12-05, freezing the catalog at
+  `2026.11.30` while the mirror carried `2026.12.04`). Both URLs are fixed
+  constants; a failed attempt writes a `sync_runs` row with `status = 'failed'`
+  so `/api/v1/health` reports the error instead of the last success.
 - Import KEV as a complete validated catalog snapshot. Validate declared/actual
   counts, unique valid IDs, required fields and catalog date/version. Replace current
   membership only after validation; removal means not in the new catalog, not no

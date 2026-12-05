@@ -63,3 +63,6 @@ coverage/
 playwright-report/
 test-results/
 *.tsbuildinfo
+
+# Vendor runtime for the ticket test command (scripts/test-ticket.sh).
+.tooling/

@@ -3,6 +3,48 @@
 All notable changes to Kevelry (package/image `cve-change-radar`). The public API
 is versioned separately at `/api/v1`; every API change in 2.0.0 is additive.
 
+## Unreleased — 2026-12-05
+
+Not published. The fixes below are built into the local `cve-change-radar:local`
+image and deployed on this host; `4.1.1` remains the newest published tag on
+`kelanach/kevelry`, so the README's pull commands are still correct.
+
+The KEV catalog had silently stopped updating four days earlier, and the rate
+limiter could be handed a fresh budget by anyone who could reach the tailnet
+binding.
+
+### Fixed
+
+- **A refused KEV fetch is now a recorded failure, and the catalog has a
+  fallback.** CISA's feed answered `403` (an edge filter, not a change in the
+  contract) from this deployment's network from 2026-12-02 onward. The import
+  threw before the validator, so no `sync_runs` row was written, `/api/v1/health`
+  kept reporting the last success as the last check with `error: null`, and the
+  corpus stayed at catalog `2026.11.30` while CISA had published `2026.12.04`
+  with four December additions. The assistant answered "0 KEV additions this
+  month" from that frozen snapshot. The fetch now falls back to CISA's own
+  `cisagov/kev-data` GitHub mirror — the source `SOURCES.md` already records as
+  acceptable — using two fixed URLs, and a fetch that fails on both writes a
+  `failed` run with both errors, so the provenance block tells the truth and the
+  next cycle still retries. Verified live after deploy: catalog `2026.12.04`,
+  1,814 entries, the four December additions present, `stale: false`.
+- **Two proxy listeners, one trust boundary each.** With a single listener,
+  Docker's NAT presented every peer as the bridge gateway, so the proxy had to
+  believe a header to learn the Cloudflare client IP — and `TRUST_PROXY` read
+  `Cf-Connecting-IP` from any caller. A tailnet caller could mint a fresh
+  600-request budget per request by sending a new value (confirmed live: `599`
+  remaining for every new header). Caddy now listens on `:8080` for the
+  loopback-only tunnel origin (which may read the edge header) and `:8081` for
+  the tailnet (which overwrites all three forwarding headers with the observed
+  peer). Verified live: spoofed headers on `:3100` now share one bucket, while
+  distinct Cloudflare IPs on the tunnel origin keep distinct buckets. Page and
+  API security headers are unchanged on both paths.
+
+**Upgrade notes:** no migration; no API change. `compose.yaml` maps the tailnet
+port to container `:8081` instead of `:8080`, so a local `docker compose up -d`
+recreates the proxy. No image was pushed for this entry; the version stays
+`4.1.1` until a release is cut.
+
 ## 4.1.1 — 2026-11-28
 
 An honest answer was accused of inventing a date: the model wrote the day a tool said it read the

@@ -16,9 +16,11 @@ itself — the dashboard steps below are the human's job.
                             │  http://127.0.0.1:18080
                             ▼
         ┌─────────── docker compose (cve-change-radar) ───────────┐
-        │  proxy  caddy:2-alpine, container :8080                 │
+        │  proxy  caddy:2-alpine, two listeners                   │
+        │    :8080 tunnel origin  — trusts Cf-Connecting-Ip       │
+        │    :8081 tailnet        — trusts only the peer          │
         │    flush_interval -1  →  SSE streams unbuffered         │
-        │    overwrites X-Forwarded-For / X-Real-IP               │
+        │    overwrites X-Forwarded-For / X-Real-IP / CF header   │
         │    security + cache headers, no `Server`                │
         │                    │  http://app:3000                   │
         │                    ▼                                    │
@@ -28,25 +30,38 @@ itself — the dashboard steps below are the human's job.
         │  volume cve-data (SQLite + CVE checkout)                │
         └─────────────────────────────────────────────────────────┘
 
- Tailscale ──http──▶ 100.124.184.116:3100 ──▶ proxy:8080 ──▶ app:3000
+ Tailscale ──http──▶ 100.124.184.116:3100 ──▶ proxy:8081 ──▶ app:3000
                     (same URL as before; still private)
 ```
 
-Published bindings: exactly two, never `0.0.0.0`.
+Published bindings: exactly two, never `0.0.0.0`. Each maps to its own Caddy
+listener, because the two paths have different trust: the tunnel origin is
+loopback-only and its `Cf-Connecting-Ip` was written by Cloudflare's edge, while
+a tailnet caller can send any header it likes and must be identified by the
+observed peer.
 
-| Host binding           | Purpose                                  |
-| ---------------------- | ---------------------------------------- |
-| `127.0.0.1:18080`      | Cloudflare Tunnel origin (`cloudflared`) |
-| `100.124.184.116:3100` | Tailscale URL the owner already uses     |
+| Host binding           | Container listener | Purpose                                  |
+| ---------------------- | ------------------ | ---------------------------------------- |
+| `127.0.0.1:18080`      | `:8080`            | Cloudflare Tunnel origin (`cloudflared`) |
+| `100.124.184.116:3100` | `:8081`            | Tailscale URL the owner already uses     |
 
 The app container has `expose: ["3000"]` only, so it is unreachable from the
 host, the tailnet, or the internet except through `proxy`.
 
 **Why 18080, not 8080:** this host's cadvisor container already publishes
 `0.0.0.0:8080` (and `[::]:8080`), so a loopback bind on 8080 fails with
-`port is already allocated`. The proxy's tunnel origin therefore uses 18080.
-The Caddyfile still listens on `:8080` inside its container; only the host side
-differs. Point the dashboard hostname at `http://127.0.0.1:18080`.
+`port is already allocated`. The host side therefore uses 18080 while Caddy
+listens on `:8080` inside its container. Point the dashboard hostname at
+`http://127.0.0.1:18080`.
+
+**Why two listeners:** with a single listener, Docker's NAT presents the peer as
+the bridge gateway, so the proxy could not tell a tunnel request from a tailnet
+request. It then had to believe a header to learn the Cloudflare client IP, and a
+tailnet caller could mint a fresh rate-limit bucket per request by sending a new
+`CF-Connecting-IP` (confirmed live on 2026-12-05: 599 remaining for every new
+value). Separate listeners make the trust boundary structural: `:8080` reads the
+edge header, `:8081` ignores every header and forwards the peer as
+`X-Forwarded-For`, `X-Real-IP` and `Cf-Connecting-Ip`.
 
 ## Prerequisites
 
@@ -132,7 +147,7 @@ docker compose build
 docker compose up -d --force-recreate
 
 docker compose ps
-# app: no published port; proxy: 127.0.0.1:18080->8080, 100.124.184.116:3100->8080
+# app: no published port; proxy: 127.0.0.1:18080->8080, 100.124.184.116:3100->8081
 docker ps --filter name=cve-change-radar --format '{{.Names}}\t{{.Ports}}'
 
 # Proxy config is valid (compose build does not parse it).

@@ -2,20 +2,32 @@
 #
 # TLS is terminated at Cloudflare, not here: cloudflared reaches this proxy as
 # http://127.0.0.1:18080 (compose publishes it on loopback) and the Tailscale
-# binding reaches the same listener. There is deliberately no hostname site
-# block and no ACME, because this process owns no certificate.
+# binding reaches the same app through a second, separate listener. There is
+# deliberately no hostname site block and no ACME, because this process owns no
+# certificate.
 #
 # Why a proxy rather than publishing the app port:
 #   - SSE on POST /api/assistant/chat must stream chunk by chunk, so the proxy
 #     disables response buffering and never compresses event streams;
-#   - one place to OVERWRITE (never append) the forwarded client identity, so
-#     the rate limiter cannot be keyed on a client-chosen value;
+#   - one place to resolve the client identity for the rate limiter;
 #   - security and cache headers on every response, including static assets
 #     that next.config.ts does not cover.
 #
+# Two listeners, one per trust boundary (2026-12-05):
+#   :8080  Cloudflare Tunnel origin, published on host loopback only. The only
+#          caller that can reach it is cloudflared, so the Cf-Connecting-Ip that
+#          Cloudflare's edge wrote is the client identity.
+#   :8081  Tailscale binding. A client header proves nothing here, so the
+#          observed peer is the identity and every forwarding header is
+#          overwritten with it. A caller cannot mint a fresh rate-limit budget
+#          by sending a new header value (which the single-listener config
+#          allowed, because Docker's NAT hides the true peer behind the bridge
+#          gateway and the proxy therefore could not tell the two apart).
+#
 # Render gate: `docker compose build` does not parse this file. Validate with
 #   docker compose exec proxy caddy validate --config /etc/caddy/Caddyfile
-# before trusting a change.
+# before trusting a change. `admin off` means a config change needs a restart,
+# not a reload.
 {
 	# No admin API: nothing on this host reconfigures Caddy at runtime.
 	admin off
@@ -35,27 +47,13 @@
 	}
 }
 
-:8080 {
+# Everything both listeners share. `{vars.client_ip}` is set by the identity
+# snippet each site imports, so the proxy body exists once.
+(edge) {
 	# The app caps request bodies at 3 MiB itself and answers a structured 413;
 	# 4 MiB leaves multipart/SSE headroom so that app error path still runs.
 	request_body {
 		max_size 4MB
-	}
-
-	# Real client identity, resolved once:
-	#   1. CF-Connecting-IP (Cloudflare's edge writes it and strips a
-	#      client-supplied value) — the tunnel path;
-	#   2. the incoming X-Forwarded-For — a caller that already went through a
-	#      trusted hop (host-local tooling);
-	#   3. the observed peer — direct tailnet/bridge callers.
-	# The app only reads these when TRUST_PROXY=true.
-	map {http.request.header.Cf-Connecting-Ip} {my.forwarded_for} {
-		"" {http.request.header.X-Forwarded-For}
-		default {http.request.header.Cf-Connecting-Ip}
-	}
-	map {my.forwarded_for} {my.client_ip} {
-		"" {http.request.remote.host}
-		default {my.forwarded_for}
 	}
 
 	reverse_proxy app:3000 {
@@ -65,9 +63,11 @@
 		# too (Cloudflare compresses at the edge instead).
 		flush_interval -1
 
-		# Overwrite, never append: a client-supplied XFF cannot survive this.
-		header_up X-Forwarded-For {my.client_ip}
-		header_up X-Real-IP {my.client_ip}
+		# Overwrite, never append: a client-supplied header cannot survive this,
+		# and the app reads the same value from every one of them.
+		header_up X-Forwarded-For {vars.client_ip}
+		header_up X-Real-IP {vars.client_ip}
+		header_up Cf-Connecting-Ip {vars.client_ip}
 		# Cloudflare terminates TLS, so the app's HTTPS-only logic (HSTS,
 		# absolute links) must see https even though this hop is plain HTTP.
 		header_up X-Forwarded-Proto https
@@ -99,4 +99,32 @@
 	# already send its own Cache-Control: `?` never weakens a directive the app
 	# chose (successful API GETs carry a short public max-age by design).
 	header ?Cache-Control "no-store"
+}
+
+# Tunnel identity: cloudflared is the only caller that reaches :8080, and
+# Cloudflare's edge writes and protects Cf-Connecting-Ip. A request without the
+# header (the container's own healthcheck) falls back to the observed peer.
+(tunnel_identity) {
+	map {http.request.header.Cf-Connecting-Ip} {my.tunnel_ip} {
+		"" {http.request.remote.host}
+		default {http.request.header.Cf-Connecting-Ip}
+	}
+	vars client_ip {my.tunnel_ip}
+}
+
+# Tailnet identity: the peer, never a header. Docker may present every tailnet
+# caller as the host address, which makes this one shared bucket — coarse but
+# honest, and not bypassable.
+(peer_identity) {
+	vars client_ip {http.request.remote.host}
+}
+
+:8080 {
+	import tunnel_identity
+	import edge
+}
+
+:8081 {
+	import peer_identity
+	import edge
 }

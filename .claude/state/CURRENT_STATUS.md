@@ -9,6 +9,8 @@ revamp shipped. Local `main` only: no remote.
 
 ## Completed
 
+- [x] v5 research + full e2e audit (2026-12-05): KEV ingestion had been silently frozen since 2026-12-02 (primary feed `403`; no `sync_runs` row; health `error: null`); fixed with CISA's official GitHub mirror as a fixed fallback plus a recorded failed attempt, verified live at catalog `2026.12.04` / 1,814 entries / 4 December additions. The single-listener proxy allowed a tailnet caller to choose its rate-limit identity via `Cf-Connecting-IP`; split into a tunnel listener (`:8080`, trusts the edge header) and a tailnet listener (`:8081`, trusts only the peer), verified live. Forward plan for a major release recorded in `docs/research/V5_SCOPE.md` (Exposure Lens). Gates: 1274 unit tests, 165 Playwright tests, lint, typecheck, `npm audit --omit=dev` clean, backups 4/4 healthy.
+
 - [x] `.claude/` agent infrastructure and root `CLAUDE.md` initialized
 - [x] Free upstream CVE, KEV and EPSS access/terms checked; see `FEASIBILITY.md`
 - [x] Existing close alternative verified: o2CVE search, statistics and priority list

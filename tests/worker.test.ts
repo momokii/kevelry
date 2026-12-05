@@ -191,6 +191,32 @@ describe("createSourceJobs", () => {
     });
   });
 
+  it("names the feed that served the KEV catalog, so a mirrored day is visible", async () => {
+    const db = makeDb();
+    const feeds: string[] = [];
+    const jobs = createSourceJobs(db, {
+      cveImport: async () => CVE_OUTCOME,
+      kevImport: async () => ({ ...KEV_RESULT, feed: "mirror" }),
+      epssImport: async () => EPSS_RESULT,
+      onKevFeed: (feed) => feeds.push(feed),
+    });
+    await jobs.kev({ signal: new AbortController().signal, now: new Date() });
+    expect(feeds).toEqual(["mirror"]);
+  });
+
+  it("reports no feed when an injected import does not know one", async () => {
+    const db = makeDb();
+    const feeds: string[] = [];
+    const jobs = createSourceJobs(db, {
+      cveImport: async () => CVE_OUTCOME,
+      kevImport: async () => KEV_RESULT,
+      epssImport: async () => EPSS_RESULT,
+      onKevFeed: (feed) => feeds.push(feed),
+    });
+    await jobs.kev({ signal: new AbortController().signal, now: new Date() });
+    expect(feeds).toEqual([]);
+  });
+
   it("maps a failed CVE import (ok:false) to a failed outcome, never a false success", async () => {
     const db = makeDb();
     const failedOutcome: CveImportOutcome = {
@@ -282,6 +308,31 @@ describe("runWorker", () => {
       expect(entry.ok).toBe(true);
     }
     expect(logs.some((entry) => entry.event === "worker-idle")).toBe(true);
+  });
+
+  it("logs a fallback line when the KEV catalog came from the mirror", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "worker-kev-feed-"));
+    tempDirs.push(dir);
+    const logs: WorkerLog[] = [];
+    const { db, scheduler } = await runWorker({
+      dataDir: dir,
+      scheduleEnabled: false,
+      deps: {
+        ...okDeps(),
+        kevImport: async () => ({ ...KEV_RESULT, feed: "mirror" }),
+      },
+      installHandlers: false,
+      log: (entry) => logs.push(entry),
+    });
+    openHandles.push(db);
+    track(scheduler);
+    // Fresh data is not the same fact as a healthy primary feed: the operator
+    // must be able to see that the mirror answered.
+    expect(logs.find((entry) => entry.event === "kev-feed-fallback")).toMatchObject({
+      event: "kev-feed-fallback",
+      source: "kev",
+      feed: "mirror",
+    });
   });
 
   it("writes one daily checkpoint after an accepted cycle and none on a repeat cycle", async () => {
